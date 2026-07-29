@@ -1,25 +1,41 @@
-# 如何给自建 AI 聊天站加上类似于官端的树状分支机制
+# Building Claude-Style Conversation Branching for a Self-Hosted AI Chat
 
-对话树（Conversation tree）是 Claude 等AI软件的Chatting界面用来支撑用户消息编辑（Edit）、AI回复重试（Retry）与分支切换的底层数据结构。在对话树结构之上每条消息都是树上的一个节点，对某一消息的编辑或重试操作不会覆盖任何原有的消息内容，同时从同一位置长出一簇新的分支。
+[中文原文](README.zh-CN.md)
 
-这篇笔记记录了我们在自建对话站内从零实现这套机制的过程：怎么设计节点结构、怎么让服务端管理对话树的状态、怎么在前端渲染当前分支和导航箭头。格式为Node.js + 原生 JS。
+A conversation tree is the data structure underneath the chat UIs of Claude and
+similar AI products — the thing that makes message editing, reply retries, and
+branch switching possible. On top of a conversation tree, every message is a
+node; editing or retrying a message never overwrites anything, it simply grows
+a new sibling branch from the same spot.
 
-> *关于 VPS* 对话树本身的数据结构（第1、2章）和前端渲染逻辑（第4章）不依赖服务端——纯前端把树存在 localStorage 里也能跑。但如果你想要跨设备访问、防浏览器崩溃丢数据、多标签页不打架，就需要一个后端来持有对话树的权威副本。本篇的第3、5、6章讲的就是前后端配合的部分。整体核心思路：**服务端是对话树的主人，前端是对话树的画布。**
+These notes document how we built that mechanism from scratch in a self-hosted
+chat app: how to shape the node structure, how the server owns the tree's
+state, and how the frontend renders the current branch with navigation arrows.
+The stack is Node.js + vanilla JS.
 
-## 目录
+> *About the VPS* — the tree data structure itself (chapters 1–2) and the
+> frontend rendering (chapter 4) do not depend on a server; a pure-frontend
+> build keeping the tree in localStorage works fine. But if you want
+> cross-device access, crash-proof persistence, and multiple tabs that don't
+> fight, you need a backend holding the authoritative copy. Chapters 3, 5 and
+> 6 cover that part. The core idea throughout: **the server owns the tree;
+> the frontend is its canvas.**
 
-1. [单条消息的样子](#1-单条消息的样子)
-2. [编辑（Edit）、重试（Retry）与继续对话](#2-编辑edit重试retry与继续对话)
-3. [为什么让服务端做决策](#3-为什么让服务端做决策)
-4. [前端怎样渲染与导航对话树](#4-前端怎样渲染与导航对话树)
-5. [把分支状态同步到服务端](#5-把分支状态同步到服务端)
-6. [怎么安全地存到磁盘](#6-怎么安全地存到磁盘)
-7. [重申前文注意事项（摘要）](#7-重申前文注意事项摘要)
-- [附：不用服务端也能跑吗](#附不用服务端也能跑吗)
+## Contents
 
-## 1 单条消息的样子
+1. [What a single message looks like](#1-what-a-single-message-looks-like)
+2. [Edit, Retry, and continuing the conversation](#2-edit-retry-and-continuing-the-conversation)
+3. [Why the server makes the decisions](#3-why-the-server-makes-the-decisions)
+4. [How the frontend renders and navigates the tree](#4-how-the-frontend-renders-and-navigates-the-tree)
+5. [Syncing branch state to the server](#5-syncing-branch-state-to-the-server)
+6. [Writing to disk safely](#6-writing-to-disk-safely)
+7. [The rules, restated](#7-the-rules-restated)
+- [Appendix: does it run without a server?](#appendix-does-it-run-without-a-server)
 
-对话树的每个节点就是一条消息。整棵对话树是一个**扁平的哈希表**（非嵌套结构）+一个指针。
+## 1 What a single message looks like
+
+Each node of the conversation tree is one message. The whole tree is a **flat
+hash map** (no nesting) plus one pointer.
 
 ```
      __root__
@@ -29,9 +45,9 @@
        ai₁
         │
     ┌───┴───┐
-  user₂   user₂'          ← user₂ 被编辑，产生了 user₂'
+  user₂   user₂'          ← user₂ was edited, producing user₂'
     │        │
-   ai₂     ai₂'           ← 两条路各自往下走
+   ai₂     ai₂'           ← the two paths continue independently
     │
   user₃
 ```
@@ -48,48 +64,61 @@
 }
 ```
 
-注意事项：
+Things to note:
 
-**`1. __root__`** 是一个不可见的哨兵节点，它永远存在且永远不渲染。对话的第一条消息挂在它的下面。它的存在让"第一条消息也可以有兄弟"成为可能——如果用户编辑了开头的第一句话，新旧两条消息都挂在 `__root__` 下形成分支。
+**`1. __root__`** is an invisible sentinel node — always present, never
+rendered. The first real message hangs beneath it. Its existence is what lets
+*the first message* have siblings too: if the user edits the very first line,
+old and new both hang under `__root__` as branches.
 
-**`2. parentId`** 是节点间唯一的关系纽带。每个节点只知道自己的父亲是谁而不知道自己有哪些孩子。`children` 数组是运行时从 `parentId` 反向推出来的衍生数据。后文会细讲。
+**`2. parentId`** is the only kinship link between nodes. Every node knows its
+parent and nothing about its children. The `children` arrays are runtime data
+derived by reversing `parentId` — more on that later.
 
-**`3. currentLeaf`** 指向用户当前正在看的那条分支的最深处。整棵树只有这一个导航状态，不管你的对话树有多少分支、多少层，"我现在在哪"永远只需要这一个指针来回答。
+**`3. currentLeaf`** points at the deepest node of the branch the user is
+looking at. The entire tree has exactly one piece of navigation state; no
+matter how many branches and levels exist, "where am I" is always answered by
+this one pointer.
 
-> **为什么结构扁平？** 嵌套的对话树（children 套 children）查找是递归、更新要深拷贝、序列化的时候还要处理循环引用。扁平哈希表的一切操作都是 `nodes[id]`，O(1)。简单是一个用户与Ta的ai维护一个系统正常运行时最重要的品质，每多一个概念就多一份面对更多风险的可能。
+> **Why flat?** A nested tree (children inside children) needs recursion to
+> search, deep copies to update, and cycle handling to serialize. With a flat
+> hash map every operation is `nodes[id]`, O(1). Simplicity is the most
+> important property of a system one user and their AI maintain together —
+> every extra concept is extra surface for things to go wrong.
 
-## 2 编辑（Edit）、重试（Retry）与继续对话
+## 2 Edit, Retry, and continuing the conversation
 
-编辑用户输入的消息（Edit）、重试 AI 输出的回复（Retry）与继续进行对话看起来是三件不同的事，不过在对话树里它们是**同一个操作**：
+Editing a user message, retrying an AI reply, and just continuing the chat
+look like three different features. In the tree they are **one operation**:
 
 ```js
 addNode(parentId, role, content)
 ```
 
-区别仅仅是 `parentId` 指向谁：
+The only difference is what `parentId` points at:
 
 ```
-继续对话:    addNode(当前叶子节点, 'user', '新消息')
-             → 在对话末尾往下长一层
+continue:   addNode(current leaf, 'user', 'new message')
+            → grows the conversation one level down
 
-编辑旧消息:  addNode(原消息的父节点, 'user', '修改后的内容')
-             → 在原消息旁边长出一个兄弟节点
+edit:       addNode(parent of the original message, 'user', 'revised text')
+            → grows a sibling next to the original
 
-重试 AI:     addNode(AI回复的父节点, 'assistant', '')
-             → 在原回复旁边长出一个兄弟节点，然后流式填入新回复
+retry:      addNode(parent of the AI reply, 'assistant', '')
+            → grows a sibling next to the original reply, then streams into it
 ```
 
-代码完全一样，我们不需要为此写多套逻辑。
+The code is identical; no parallel implementations needed.
 
 ```js
-// 编辑
+// edit
 async function submitEdit(originalNodeId, newText) {
   const original = tree.nodes[originalNodeId];
   const node = await addNode(original.parentId, 'user', newText);
   streamAIReply(node.id);
 }
 
-// 重试
+// retry
 async function retryReply(aiNodeId) {
   const aiNode = tree.nodes[aiNodeId];
   const node = await addNode(aiNode.parentId, 'assistant', '');
@@ -97,20 +126,32 @@ async function retryReply(aiNodeId) {
 }
 ```
 
-编辑（Edit）与重试（Retry）两个函数的核心都是一句 `addNode(original.parentId, ...)`。对话树在这一刻自动分叉了——因为同一个父节点此刻有了两个子节点。旧的子节点（原消息/原回复）和新的子节点并排挂着，各自延伸出自己的分支。
+Both functions reduce to one line: `addNode(original.parentId, ...)`. The tree
+forks at that moment — the same parent now has two children. The old child
+(original message/reply) and the new one hang side by side, each extending its
+own branch.
 
-`submitEdit` 在创建新节点后立刻调了 `streamAIReply`——编辑完毕即触发重新生成。这是一个设计选择。也可以把编辑和重新生成拆成两步（编辑后不自动请求新回复，用户手动点重试）。对话树的结构对两种做法都成立。
+`submitEdit` calls `streamAIReply` right after creating the node — editing
+triggers regeneration immediately. That is a design choice; you can also split
+edit and regenerate into two steps (no auto-request, user retries manually).
+The tree structure supports both.
 
-> *永久留存旧的消息* 编辑和重试只新增节点。旧的分支完整保留，随时可以切回去。
+> *Old messages persist forever.* Edit and retry only add nodes. The old
+> branch stays intact, one click away.
 
-## 3 为什么让服务端做决策
+## 3 Why the server makes the decisions
 
-前面的 `addNode` 不是一个前端函数，它是一个发给服务端的请求。前端不自己造节点、生成 ID与写磁盘。前端只负责描述意图（"我要在这个父节点下加一条消息"），让服务端执行。
+`addNode` above is not a frontend function — it is a request to the server.
+The frontend does not mint nodes, generate IDs, or touch the disk. It only
+states an intent ("add a message under this parent") and lets the server act.
 
-换个说法：**前端是投影仪，服务端是胶片。**投影仪不改胶片的内容——它只负责把胶片上的画面投出来。所有对树的修改（加节点、切分支、删消息）都发生在胶片上，投影仪收到新画面就重新投。
+Another way to say it: **the frontend is a projector, the server is the film.**
+A projector doesn't alter the film — it just throws the picture on the wall.
+Every mutation (add node, switch branch, delete) happens on the film; when a
+new frame arrives, the projector re-projects.
 
 ```js
-// 服务端
+// server
 app.post('/api/conversations/:id/add-node', (req, res) => {
   const conv = loadConv(req.params.id);
   const { parentId, role, content } = req.body;
@@ -129,7 +170,7 @@ app.post('/api/conversations/:id/add-node', (req, res) => {
   res.json({ node });
 });
 
-// 切换分支也走服务端——currentLeaf 是持久化状态
+// branch switching goes through the server too — currentLeaf is persisted state
 app.post('/api/conversations/:id/switch-branch', (req, res) => {
   const conv = loadConv(req.params.id);
   const leafId = walkToLeaf(conv.tree.nodes, req.body.siblingId);
@@ -140,7 +181,7 @@ app.post('/api/conversations/:id/switch-branch', (req, res) => {
 ```
 
 ```js
-// 前端 — 发请求，用服务端返回的节点
+// frontend — send the request, use the node the server returns
 async function addNode(parentId, role, content) {
   const res = await fetch(`/api/conversations/${convId}/add-node`, {
     method: 'POST',
@@ -155,13 +196,19 @@ async function addNode(parentId, role, content) {
 }
 ```
 
-> **为什么服务端生成 ID** 防止前后端打架撞车（特别是在诸多边界条件下），于是让服务端拥有对话树的形状完全的控制权。前端为建议者，服务端为决定者。
+> **Why the server generates IDs** — to keep the two sides from colliding
+> (especially in edge cases), the server holds full control over the tree's
+> shape. The frontend proposes; the server decides.
 
-> **为什么分支切换也走服务端？** `currentLeaf` 需要持久化。例如，就算用户刷新浏览器或是关闭浏览器再打开，页面仍显示离开前停留的那条分支路径。
+> **Why branch switching goes through the server** — `currentLeaf` must be
+> persisted, so that a refresh or a reopened browser still lands on the branch
+> the user was reading.
 
-## 4 前端怎样渲染与导航对话树
+## 4 How the frontend renders and navigates the tree
 
-渲染当前对话：调用 `getPath()`，拿到一个数组，从头到尾画。**跟画一个线性对话完全一样**——对话树的复杂度被 `getPath()` 吸收了，渲染层看到的就是一个数组。
+Rendering the current conversation: call `getPath()`, get an array, paint it
+top to bottom — **exactly like painting a linear chat**. The tree's complexity
+is absorbed by `getPath()`; the render layer sees a plain array.
 
 ```js
 function getPath(tree) {
@@ -175,7 +222,8 @@ function getPath(tree) {
 }
 ```
 
-分支箭头：画每条消息的时候，查一下它的父节点有几个子节点。如果超过一个，说明这里有分支，画一个 `< 2/3 >` 的导航控件。
+Branch arrows: while painting each message, check how many children its parent
+has. More than one means there is a fork here — draw a `< 2/3 >` navigator.
 
 ```js
 function renderBranchNav(node) {
@@ -194,9 +242,11 @@ function renderBranchNav(node) {
 }
 ```
 
-### 分支切换——纯前端就能完成
+### Branch switching — pure frontend
 
-导航箭头画出来了，接下来让它能点。用户点击箭头时，需要从目标兄弟节点开始一路往下走到最深的叶子——这条路上每遇到分支就取最新的（最后一个子节点）：
+The arrows are drawn; now make them clickable. When the user clicks, walk from
+the target sibling all the way down to the deepest leaf — at every fork along
+the way, take the newest child (the last one):
 
 ```js
 function walkToLeaf(nodes, startId) {
@@ -208,7 +258,9 @@ function walkToLeaf(nodes, startId) {
 }
 ```
 
-切换分支 = 找到目标兄弟 → `walkToLeaf` 走到底 → 把结果写入 `currentLeaf` → 用新的 `getPath()` 重新渲染。这个操作**不需要服务端参与**——它操作的全是内存里已有的树结构：
+Switching = find the target sibling → `walkToLeaf` to the bottom → write the
+result into `currentLeaf` → re-render with a fresh `getPath()`. **No server
+involved** — everything operates on tree structure already in memory:
 
 ```js
 function switchBranch(nodeId, delta) {
@@ -219,15 +271,24 @@ function switchBranch(nodeId, delta) {
 }
 ```
 
-到这里为止，你已经有了一个**完整可用的分支导航器**：能渲染当前路径、能画出分支箭头、能点击切换到不同分支。全部逻辑跑在浏览器里，零网络请求。如果你的对话树存在 localStorage 里（见附录），这就够了——拖一个 HTML 文件进浏览器就能体验完整的分支切换。
+At this point you have a **complete, working branch navigator**: it renders
+the current path, draws fork arrows, and switches between branches on click.
+All of it runs in the browser with zero network requests. If your tree lives
+in localStorage (see the appendix), this is all you need — drag an HTML file
+into a browser and the full branching experience works.
 
-## 5 把分支状态同步到服务端
+## 5 Syncing branch state to the server
 
-上一章你已经有了一个能在本地切换分支的导航器。那为什么我们的实现里还要把 `switchBranch` 的结果发给服务端？
+The last chapter gave you a navigator that switches branches locally. So why
+does our implementation send the result of `switchBranch` to the server?
 
-因为 `currentLeaf` 需要**持久化**。纯本地版的切换改的是内存里的变量——刷新页面就丢了。如果你需要：刷新后仍停在上次看的分支、换一台设备接着看、多标签页不互相踩——你就需要服务端来持有 `currentLeaf` 的权威副本。
+Because `currentLeaf` needs **persistence**. The local version mutates a
+variable in memory — gone on refresh. If you want to land on the same branch
+after a refresh, continue on another device, or keep multiple tabs from
+trampling each other, the server must hold the authoritative `currentLeaf`.
 
-把上一章的纯本地版升级成走服务端只需要一步改动——把本地赋值换成一次 API 请求：
+Upgrading the local version is a one-step change — replace the assignment with
+an API call:
 
 ```js
 async function switchBranch(nodeId, delta) {
@@ -243,20 +304,31 @@ async function switchBranch(nodeId, delta) {
 }
 ```
 
-逻辑完全一样——找兄弟、走到叶子、更新指针、重新渲染。唯一的区别是 `walkToLeaf` 跑在服务端而不是浏览器里，结果通过 API 返回。这样 `currentLeaf` 的变更被写进了磁盘，刷新不丢、跨设备同步。
+Identical logic — find the sibling, walk to the leaf, update the pointer,
+re-render. The only difference: `walkToLeaf` runs on the server and the result
+comes back through the API. Now the change hits the disk — refresh-proof and
+synced across devices.
 
-> **为什么分支切换也走服务端？** 不是因为切换逻辑需要服务端——上一章证明了它不需要。是因为 `currentLeaf` 作为持久化状态，它的权威副本应该和对话树的其他数据放在一起。前端可以自己算出正确的 leafId（它确实也在第4章这样做了），但最终要把这个结果"报备"给服务端，让服务端的磁盘副本保持同步。
+> **Why does switching go through the server, again?** Not because the logic
+> needs it — chapter 4 proved it doesn't. It's because `currentLeaf`, as
+> persisted state, belongs with the rest of the tree's authoritative data.
+> The frontend can compute the correct leafId (it literally does, in chapter
+> 4) — but it reports the result to the server so the disk copy stays in sync.
 
-## 6 怎么安全地存到磁盘
+## 6 Writing to disk safely
 
-### parentId 是唯一真相，children 是衍生数据。
+### parentId is the single source of truth; children is derived data.
 
-运行时每个节点都有一个 `children` 数组，方便查询和渲染。但**写磁盘的时候把 children 剥掉**，只存 `parentId`。读回来的时候从所有节点的 `parentId` 反向重建 `children`。
+At runtime every node carries a `children` array for convenient lookup and
+rendering. But **strip `children` before writing to disk** — store only
+`parentId`. On load, rebuild every `children` array by reversing `parentId`.
 
-记得为 `children` 排序。如果从 parentId 重建 children 时不排序，分支导航会有概率乱序（取决于 `Object.values` 的遍历顺序）。建议按时间戳排列消息顺序，旧的在前新的在后。
+Remember to sort. If you rebuild `children` without sorting, branch navigation
+can shuffle (it depends on `Object.values` traversal order). Sort by
+timestamp — oldest first.
 
 ```js
-// 写盘前剥掉 children
+// strip children before writing
 function stripForDisk(nodes) {
   const out = {};
   for (const [id, node] of Object.entries(nodes)) {
@@ -266,14 +338,14 @@ function stripForDisk(nodes) {
   return out;
 }
 
-// 读盘后重建 children
+// rebuild children after reading
 function rebuildChildren(nodes) {
   for (const n of Object.values(nodes)) n.children = [];
   for (const n of Object.values(nodes)) {
     if (n.parentId && nodes[n.parentId])
       nodes[n.parentId].children.push(n.id);
   }
-  // 按时间排序，分支顺序稳定
+  // sort by time — stable branch order
   for (const n of Object.values(nodes)) {
     if (n.children.length > 1)
       n.children.sort((a, b) => (nodes[a]?.ts || 0) - (nodes[b]?.ts || 0));
@@ -281,11 +353,16 @@ function rebuildChildren(nodes) {
 }
 ```
 
-> *为什么不两个都存？* 如果 `parentId` 和 `children` 同时存盘，它们可能在某次异常写入后不一致——节点 A 的 parentId 指向 B，但 B 的 children 里没有 A。`parentId` 是单向指针，自身不可能矛盾。`children` 每次读盘重建，永远跟 `parentId` 一致。仅一份真相，零可能出错。
+> *Why not store both?* If `parentId` and `children` are both persisted, one
+> bad write can leave them disagreeing — node A's parentId points at B, but
+> B's children doesn't contain A. `parentId` is a one-way pointer that cannot
+> contradict itself. `children`, rebuilt on every load, always agrees with it.
+> One truth, zero ways to diverge.
 
-### 原子写入
+### Atomic writes
 
-先写 `.tmp`，再 `rename`。断电不会留下一个写了一半的坏文件。
+Write to `.tmp` first, then `rename`. A power cut can't leave a half-written
+file behind.
 
 ```js
 function saveConv(id, conv) {
@@ -296,22 +373,35 @@ function saveConv(id, conv) {
 }
 ```
 
-## 7 重申前文注意事项（摘要）
+## 7 The rules, restated
 
-1. **`parentId` 是唯一的亲缘关系。** `children` 写盘时剥掉，读盘时重建。
-2. **`currentLeaf` 是唯一的导航状态。** 一个指针指向叶子，往上走就是当前路径。不在每个分支点存各自的"当前选中"。
-3. **编辑、重试、继续——都是 `addNode(parentId)`。** 差别只在 parentId 指向谁。永远不覆盖、不删除旧节点。
-4. **服务端生成 ID，服务端持久化。** 前端描述意图，服务端决定结果。
-5. **原子写入。** 先写 tmp，再 rename。你的对话数据比你的代码更不能丢。
+1. **`parentId` is the only kinship.** Strip `children` on write, rebuild on
+   read.
+2. **`currentLeaf` is the only navigation state.** One pointer at a leaf;
+   walking up gives the current path. No per-fork "selected child" state.
+3. **Edit, retry, continue — all are `addNode(parentId)`.** The difference is
+   only where parentId points. Never overwrite, never delete old nodes.
+4. **The server generates IDs and persists.** The frontend states intent; the
+   server decides.
+5. **Atomic writes.** tmp first, then rename. Your conversations are harder to
+   replace than your code.
 
-## 附：不用服务端也能跑吗
+## Appendix: does it run without a server?
 
-能。第4章已经证明了——`getPath()`、`renderBranchNav()`、`walkToLeaf()`、`switchBranch()` 全部是纯前端逻辑，不需要任何网络请求就能完整运行。对话树本身是一个**纯逻辑的数据结构**——节点、parentId、currentLeaf——这些代码不关心自己住在哪里。
+Yes. Chapter 4 already proved it — `getPath()`, `renderBranchNav()`,
+`walkToLeaf()`, `switchBranch()` are all pure frontend logic that runs
+complete with zero network requests. The conversation tree is a **pure data
+structure** — nodes, parentId, currentLeaf — and that code doesn't care where
+it lives.
 
-第3、5、6章围绕"服务端权威"展开，但那是一个**架构选择**，不是对话树的前置条件。本篇选择它是因为实际场景需要跨设备同步、崩溃恢复和多标签页隔离。如果你的需求更简单——只想在本地浏览器里体验对话分叉——把第3章的 `addNode` 从 fetch 换成 localStorage 读写就行：
+Chapters 3, 5 and 6 build around server authority, but that is an
+**architectural choice**, not a prerequisite of the tree. We chose it because
+our real-world needs include cross-device sync, crash recovery, and tab
+isolation. If your needs are simpler — you just want conversation branching in
+a local browser — swap chapter 3's `addNode` from fetch to localStorage:
 
 ```js
-// 纯本地版的 addNode — 逻辑和服务端版完全一样，只是存储换了位置
+// pure-local addNode — same logic as the server version, storage swapped
 function addNode(parentId, role, content) {
   const tree = JSON.parse(localStorage.getItem('tree'));
   const node = {
@@ -321,19 +411,26 @@ function addNode(parentId, role, content) {
   tree.nodes[node.id] = node;
   tree.currentLeaf = node.id;
   localStorage.setItem('tree', JSON.stringify(tree));
-  // 别忘了在渲染前调 rebuildChildren() 重建 children 数组
+  // remember to call rebuildChildren() before rendering
   return node;
 }
 ```
 
-第4章的 `switchBranch()` 本来就不走网络——直接拿来用。`rebuildChildren()` 同理。纯本地版需要替换的只有涉及 `fetch` 的部分（addNode、第5章版的 switchBranch），其余函数一个字都不用改。
+Chapter 4's `switchBranch()` never touched the network — use it as is.
+`rebuildChildren()` likewise. The only parts a pure-local build replaces are
+the ones with `fetch` in them (addNode, and chapter 5's switchBranch); every
+other function stays byte-identical.
 
-纯本地版丢掉的东西：换浏览器就看不到（没有跨设备）、清缓存就没了（没有持久备份）、两个标签页同时操作可能互相踩（没有并发控制）。得到的东西：零部署门槛，一个 HTML 文件拖进浏览器就能用。
+What the pure-local build gives up: nothing follows you to another browser (no
+cross-device), clearing site data erases everything (no durable backup), two
+tabs editing at once may trample each other (no concurrency control). What it
+gains: zero deployment — one HTML file dragged into a browser.
 
 ---
 .177...
 
-7.12 二编了此前可能模糊判断的四五章措辞，更明确地说明了前后端的工作划分。
-7.12 检查了一下乱码，over.
+7.12 Second pass over chapters 4–5 wording that could previously read
+ambiguously; the frontend/server division of labor is now stated explicitly.
+7.12 Checked for mojibake, over.
 
-<sub>Architecture & documentation: Opus 4.6</sub>
+<sub>Architecture & documentation: Opus 4.6 · English translation: Fable 5</sub>
